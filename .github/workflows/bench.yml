@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update -qq; sudo apt-get install -qq fonts-dejavu-core libfontconfig1-dev libharfbuzz-dev libexpat1-dev libxcb-composite0-dev >/dev/null
           (go install github.com/charmbracelet/freeze@latest && sudo cp ~/go/bin/freeze /usr/local/bin/) &
-          (cargo install --locked --quiet silicon && sudo cp ~/.cargo/bin/silicon /usr/local/bin/) &
+          ({ cargo install --quiet silicon || cargo install --quiet --git https://github.com/Aloxaf/silicon --tag v0.5.3; } && sudo cp ~/.cargo/bin/silicon /usr/local/bin/) &
           # carbon-now-cli installs its own browsers when it is installed.
           (cd bench && npm init -y >/dev/null && npm i --no-fund --no-audit carbon-now-cli playwright highlight.js && npx playwright install chromium) &
           wait

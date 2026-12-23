@@ -1,8 +1,9 @@
 //! A streaming PNG encoder for flat, mostly empty pictures.
 //!
-//! Rows arrive one at a time and are Sub-filtered, so flat areas become zeros. The matcher
-//! knows the picture's shape: it tries a run, the row above, and the row above moved by one
-//! pixel (which is where a 45 degree gradient repeats) before it asks its hash table.
+//! Rows arrive one at a time. Each names its filter, and the caller says which parts are the
+//! same as in the row above, so most of the picture is neither read nor compared: it becomes a
+//! run of zeros directly. For the rest, the matcher tries a run, the row above, and the row
+//! above moved by one pixel (which is where a 45 degree gradient repeats) before its hash table.
 
 const WINDOW: usize = 32768;
 const BATCH: usize = 98304;
@@ -37,9 +38,23 @@ fn agree(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
     n
 }
 
-/// Whether the 64 bytes at `i` equal those three before them.
-fn flat(px: &[u8], i: usize) -> bool {
-    px[i..i + 64] == px[i - 3..i + 61]
+/// `out[i] = x[i] - y[i]`, eight bytes at a time.
+fn difference(x: &[u8], y: &[u8], out: &mut [u8]) {
+    let n = x.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        let a = load64(x, i);
+        let b = load64(y, i);
+        if a != b {
+            let d = ((a | HIGH) - (b & !HIGH)) ^ ((a ^ !b) & HIGH);
+            out[i..i + 8].copy_from_slice(&d.to_le_bytes());
+        }
+        i += 8;
+    }
+    while i < n {
+        out[i] = x[i].wrapping_sub(y[i]);
+        i += 1;
+    }
 }
 
 fn log2(v: u32) -> u32 {
@@ -204,7 +219,7 @@ const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 
 pub struct Encoder {
     bits: Bits,
     buf: Vec<u8>,
-    start: usize,
+    above: Vec<u8>,
     table: Vec<u32>,
     tokens: Vec<u32>,
     lit_freq: Vec<u32>,
@@ -279,7 +294,7 @@ impl Encoder {
         Encoder {
             bits: Bits { out, acc: 0, count: 0 },
             buf: Vec::with_capacity(WINDOW + BATCH + 3 * width + 1),
-            start: 0,
+            above: vec![0u8; 3 * width],
             table: vec![0u32; 1 << HASH_BITS],
             tokens: Vec::with_capacity(MAX_TOKENS + 8),
             lit_freq: vec![0u32; 286],
@@ -291,65 +306,134 @@ impl Encoder {
         }
     }
 
-    /// Adds a row of RGB pixels.
+    /// Adds a row that differs from the one above everywhere, with the Sub filter.
     pub fn row(&mut self, px: &[u8]) {
+        self.begin(1);
         let at = self.buf.len();
-        self.buf.push(1);
-        self.buf.extend_from_slice(px);
-        let n = px.len();
-        let mut a = self.adler_a + 1;
-        let mut b = self.adler_b + a;
-        {
-            let out = &mut self.buf[at + 1..at + 1 + n];
-            let mut i = 3;
-            for k in 0..3 {
-                a += px[k] as u64;
-                b += a;
+        self.buf.extend_from_slice(&px[0..3]);
+        self.buf.resize(at + px.len(), 0);
+        difference(&px[3..px.len()], &px[0..px.len() - 3], &mut self.buf[at + 3..at + px.len()]);
+        self.above.copy_from_slice(px);
+        self.sum(at);
+        self.tokenize(at - 1);
+    }
+
+    /// Adds a row that is the same as the one above but in `parts`, which are ranges of
+    /// bytes, in order. It gets the Up filter.
+    pub fn row_like_above(&mut self, px: &[u8], parts: &[(usize, usize)]) {
+        self.begin(2);
+        let mut from = self.buf.len() - 1;
+        let mut done = 0;
+        for k in 0..parts.len() {
+            let (a, b) = parts[k];
+            if a >= b {
+                continue;
             }
-            while i + 8 <= n {
-                // Flat areas, 64 bytes at a time. Zeros add nothing to `a`.
-                while i + 64 <= n && flat(px, i) {
-                    out[i..i + 64].copy_from_slice(&[0; 64]);
-                    b += 64 * a;
-                    i += 64;
-                }
-                if i + 8 > n {
-                    break;
-                }
-                let x = load64(px, i);
-                let y = load64(px, i - 3);
-                if x == y {
-                    out[i..i + 8].copy_from_slice(&[0; 8]);
-                    b += 8 * a;
-                } else {
-                    let d = ((x | HIGH) - (y & !HIGH)) ^ ((x ^ !y) & HIGH);
-                    let bytes = d.to_le_bytes();
-                    out[i..i + 8].copy_from_slice(&bytes);
-                    for k in 0..8 {
-                        a += bytes[k] as u64;
-                        b += a;
-                    }
-                }
-                i += 8;
+            if a > done {
+                self.tokenize(from);
+                self.zeros(a - done);
+                from = self.buf.len();
             }
-            while i < n {
-                let d = px[i].wrapping_sub(px[i - 3]);
-                out[i] = d;
-                a += d as u64;
-                b += a;
-                i += 1;
-            }
+            let at = self.buf.len();
+            self.buf.resize(at + b - a, 0);
+            difference(&px[a..b], &self.above[a..b], &mut self.buf[at..at + b - a]);
+            self.above[a..b].copy_from_slice(&px[a..b]);
+            self.sum(at);
+            done = b;
         }
-        self.adler_a = a % 65521;
-        self.adler_b = b % 65521;
-        if self.buf.len() - self.start >= BATCH {
-            self.compress();
+        self.tokenize(from);
+        if done < px.len() {
+            self.zeros(px.len() - done);
         }
     }
 
-    fn compress(&mut self) {
+    fn begin(&mut self, filter: u8) {
+        // Keep one window of history at the front of the buffer.
         let end = self.buf.len();
-        let mut i = self.start;
+        if end >= WINDOW + BATCH {
+            let cut = end - WINDOW;
+            self.buf.copy_within(cut..end, 0);
+            self.buf.truncate(WINDOW);
+            for k in 0..self.table.len() {
+                let v = self.table[k] as usize;
+                self.table[k] = if v > cut { (v - cut) as u32 } else { 0 };
+            }
+        }
+        self.buf.push(filter);
+        self.adler_a = (self.adler_a + filter as u64) % 65521;
+        self.adler_b = (self.adler_b + self.adler_a) % 65521;
+    }
+
+    /// Adds what follows `at` in the buffer to the checksum.
+    fn sum(&mut self, at: usize) {
+        let bytes = &self.buf[at..self.buf.len()];
+        let n = bytes.len();
+        let mut a = self.adler_a;
+        let mut b = self.adler_b;
+        let mut i = 0;
+        while i + 8 <= n {
+            let x = load64(bytes, i);
+            b += 8 * a;
+            if x != 0 {
+                // Bytes 0, 2, 4, 6 and 1, 3, 5, 7 in lanes of 16 bits. The top lane of each
+                // product is a sum of the bytes, plain or weighted.
+                let even = x & 0x00ff_00ff_00ff_00ff;
+                let odd = x >> 8 & 0x00ff_00ff_00ff_00ff;
+                a += (even + odd).wrapping_mul(0x0001_0001_0001_0001) >> 48;
+                b += (even.wrapping_mul(0x0008_0006_0004_0002) >> 48) + (odd.wrapping_mul(0x0007_0005_0003_0001) >> 48);
+            }
+            i += 8;
+        }
+        while i < n {
+            a += bytes[i] as u64;
+            b += a;
+            i += 1;
+        }
+        self.adler_a = a % 65521;
+        self.adler_b = b % 65521;
+    }
+
+    /// Adds `n` zeros, without looking at any.
+    fn zeros(&mut self, n: usize) {
+        let at = self.buf.len();
+        self.buf.resize(at + n, 0);
+        self.adler_b = (self.adler_b + n as u64 * self.adler_a) % 65521;
+        let mut left = n;
+        if self.buf[at - 1] != 0 {
+            self.literal(0);
+            left -= 1;
+        }
+        while left >= 3 {
+            let take = if left > 258 { 258 } else { left };
+            self.pair(take, 1);
+            left -= take;
+        }
+        for _ in 0..left {
+            self.literal(0);
+        }
+    }
+
+    fn literal(&mut self, byte: u8) {
+        self.tokens.push(byte as u32);
+        self.lit_freq[byte as usize] += 1;
+        if self.tokens.len() >= MAX_TOKENS {
+            self.block(false);
+        }
+    }
+
+    fn pair(&mut self, len: usize, dist: usize) {
+        self.tokens.push(MATCH | (len as u32) << 15 | (dist as u32 - 1));
+        self.lit_freq[length_code(len as u32).0] += 1;
+        self.dist_freq[distance_code(dist as u32 - 1).0] += 1;
+        if self.tokens.len() >= MAX_TOKENS {
+            self.block(false);
+        }
+    }
+
+    /// Turns what follows `from` in the buffer into tokens.
+    fn tokenize(&mut self, from: usize) {
+        let end = self.buf.len();
+        let mut i = from;
         while i < end {
             let max = if end - i < 258 { end - i } else { 258 };
             let mut best = 0;
@@ -391,31 +475,13 @@ impl Encoder {
                 }
             }
             if best >= 4 {
-                self.tokens.push(MATCH | (best as u32) << 15 | (dist as u32 - 1));
-                self.lit_freq[length_code(best as u32).0] += 1;
-                self.dist_freq[distance_code(dist as u32 - 1).0] += 1;
+                self.pair(best, dist);
                 i += best;
             } else {
-                let byte = self.buf[i];
-                self.tokens.push(byte as u32);
-                self.lit_freq[byte as usize] += 1;
+                self.literal(self.buf[i]);
                 i += 1;
             }
-            if self.tokens.len() >= MAX_TOKENS {
-                self.block(false);
-            }
         }
-        // Keep one window of history at the front of the buffer.
-        if end > WINDOW {
-            let cut = end - WINDOW;
-            self.buf.copy_within(cut..end, 0);
-            self.buf.truncate(WINDOW);
-            for k in 0..self.table.len() {
-                let v = self.table[k] as usize;
-                self.table[k] = if v > cut { (v - cut) as u32 } else { 0 };
-            }
-        }
-        self.start = self.buf.len();
     }
 
     fn block(&mut self, last: bool) {
@@ -516,7 +582,6 @@ impl Encoder {
 
     /// Ends the picture and returns the file.
     pub fn finish(mut self) -> Vec<u8> {
-        self.compress();
         self.block(true);
         self.bits.finish();
         let table = crc_tables();

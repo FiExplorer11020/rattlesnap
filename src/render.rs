@@ -240,6 +240,7 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
     let mut png = Encoder::new(width, height);
     let mut row = vec![0u8; 3 * width];
     let right = pad + win_w;
+    let mut before = (right, pad);
     for y in 0..height {
         let in_window = y >= pad && y < pad + win_h;
         let wy = if in_window { y - pad } else { 0 };
@@ -247,7 +248,14 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
         let edge = if wy < win_h - 1 - wy { wy } else { win_h - 1 - wy };
         let round = if in_window && edge < RADIUS { RADIUS } else { 0 };
 
-        row.copy_from_slice(&gradient[3 * y..3 * (y + width)]);
+        // Below the first corners, the window's inside is the row above's, but for its text.
+        let steady = in_window && wy >= RADIUS && round == 0;
+        if steady {
+            row[0..3 * pad].copy_from_slice(&gradient[3 * y..3 * (y + pad)]);
+            row[3 * right..3 * width].copy_from_slice(&gradient[3 * (y + right)..3 * (y + width)]);
+        } else {
+            row.copy_from_slice(&gradient[3 * y..3 * (y + width)]);
+        }
         if options.shadow && shade_y[y] > 0 {
             let dark = shade_y[y] * DARK / 256;
             let from = pad.saturating_sub(SOFT);
@@ -259,8 +267,14 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                 shade(&mut row[3 * (right - round)..3 * to], &shade_x[right - round..to], dark);
             }
         }
+        // The pixels that this row draws on.
+        let mut drawn = (right, pad);
         if in_window {
-            row[3 * (pad + round)..3 * (right - round)].copy_from_slice(&blank[0..3 * (win_w - 2 * round)]);
+            if !steady {
+                row[3 * (pad + round)..3 * (right - round)].copy_from_slice(&blank[0..3 * (win_w - 2 * round)]);
+            } else if before.0 < before.1 {
+                row[3 * before.0..3 * before.1].copy_from_slice(&blank[0..3 * (before.1 - before.0)]);
+            }
             for i in 0..round {
                 let r = RADIUS as f32;
                 let cover = inside(r - i as f32 - 0.5, r - edge as f32 - 0.5, r);
@@ -277,6 +291,7 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                     let lights = [0xff5f57u32, 0xfebc2e, 0x28c840];
                     for light in 0..3 {
                         let center = pad + INSET + 12 + light * 40;
+                        drawn = (pad + INSET - 1, center + 13);
                         for x in center - 13..center + 13 {
                             let cover = inside(x as f32 + 0.5 - center as f32, wy as f32 + 0.5 - middle, 12.0);
                             for k in 0..3 {
@@ -289,6 +304,10 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                 if wy >= top && wy < top + CELL_H {
                     let x = pad + (win_w - title.len() * CELL_W) / 2;
                     draw(&mut row, x, &title, wy - top, &ink);
+                    if title.len() > 0 {
+                        let left = if drawn.0 < x { drawn.0 } else { x };
+                        drawn = (left, x + title.len() * CELL_W);
+                    }
                 }
             } else if wy >= bar && wy < win_h - INSET {
                 let line = (wy - bar) / LINE_H;
@@ -298,10 +317,22 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                         draw(&mut row, pad + INSET, &number(options.first + line, digits), line_y, &ink);
                     }
                     draw(&mut row, pad + INSET + gutter, &lines[line], line_y, &ink);
+                    if gutter + lines[line].len() > 0 {
+                        drawn = (pad + INSET, pad + INSET + gutter + lines[line].len() * CELL_W);
+                    }
                 }
             }
         }
-        png.row(&row);
+        if steady {
+            let from = if drawn.0 < before.0 { drawn.0 } else { before.0 };
+            let to = if drawn.1 > before.1 { drawn.1 } else { before.1 };
+            png.row_like_above(&row, &[(0, 3 * pad), (3 * from, 3 * to), (3 * right, 3 * width)]);
+        } else if in_window {
+            png.row_like_above(&row, &[(0, 3 * width)]);
+        } else {
+            png.row(&row);
+        }
+        before = drawn;
     }
     png.finish()
 }
