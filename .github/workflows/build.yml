@@ -25,6 +25,8 @@ jobs:
           python3 -c "
           import glob; from PIL import Image
           for p in sorted(glob.glob('*.png')): im=Image.open(p); im.load(); print(p, im.size)"
+      - name: Odd inputs
+        run: scripts/odd.sh
       - name: Profile
         continue-on-error: true
         run: |
