@@ -1,0 +1,26 @@
+name: build
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Same source with rustc (diagnostics and a reference)
+        if: always()
+        run: rustc --edition 2024 -O -A warnings -o snap-rustc src/main.rs && ./snap-rustc --time -o rustc.png src/png.rs
+      - name: Toolchain
+        if: always()
+        run: scripts/toolchain.sh
+      - name: Rattle
+        if: always()
+        run: scripts/build.sh && ./rattlesnap --time -o rattle.png src/png.rs && cmp rattle.png rustc.png && ./rattlesnap --time --lines 20:45 -n -o small.png src/lang.rs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: |
+            *.png
+            rattlesnap

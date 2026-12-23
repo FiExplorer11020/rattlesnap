@@ -1,0 +1,298 @@
+//! Draws the window, one row of pixels at a time. No picture is ever held in memory.
+
+use crate::fontdata::{ATLAS, EXTRA};
+use crate::png::Encoder;
+use crate::theme::{CLASSES, GUTTER, PLAIN, TITLE, Theme};
+
+/// Everything is at 2x: these are pixels of the file.
+const CELL_W: usize = 18;
+const CELL_H: usize = 40;
+const LINE_H: usize = 42;
+const BAR: usize = 80;
+const INSET: usize = 44;
+const RADIUS: usize = 22;
+const SOFT: usize = 72;
+const DROP: usize = 28;
+const DARK: u32 = 120;
+const MAX_COLUMNS: usize = 560;
+const NO_GLYPH: u16 = 0xffff;
+const TAB: usize = 4;
+
+pub struct Options {
+    pub title: String,
+    pub numbers: bool,
+    pub first: usize,
+    pub padding: usize,
+    pub shadow: bool,
+    pub bar: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Cell {
+    glyph: u16,
+    class: u8,
+}
+
+fn channel(color: u32, k: usize) -> u32 {
+    color >> (16 - 8 * k as u32) & 255
+}
+
+fn mix(from: u32, to: u32, part: u32, whole: u32) -> u8 {
+    ((from * (whole - part) + to * part + whole / 2) / whole) as u8
+}
+
+fn glyph(c: u32) -> u16 {
+    if c == 32 || c == 160 {
+        return NO_GLYPH;
+    }
+    if c > 32 && c < 127 {
+        return (c - 32) as u16;
+    }
+    if c > 160 && c < 256 {
+        return (c - 160 + 95) as u16;
+    }
+    let mut box_at = 0;
+    for i in 0..EXTRA.len() {
+        if EXTRA[i] == c {
+            return (191 + i) as u16;
+        }
+        if EXTRA[i] == 0x25a1 {
+            box_at = i;
+        }
+    }
+    (191 + box_at) as u16
+}
+
+/// Splits highlighted text into lines of cells.
+fn layout(text: &str, classes: &[u8]) -> Vec<Vec<Cell>> {
+    let mut lines: Vec<Vec<Cell>> = Vec::new();
+    let mut line: Vec<Cell> = Vec::new();
+    let mut at = 0;
+    for c in text.chars() {
+        let class = if at < classes.len() { classes[at] } else { PLAIN };
+        at += c.len_utf8();
+        if c == '\n' {
+            lines.push(line);
+            line = Vec::new();
+        } else if line.len() >= MAX_COLUMNS {
+            line[MAX_COLUMNS - 1] = Cell { glyph: glyph(0x2026), class: GUTTER };
+        } else if c == '\t' {
+            let stop = (line.len() / TAB + 1) * TAB;
+            while line.len() < stop {
+                line.push(Cell { glyph: NO_GLYPH, class });
+            }
+        } else if c != '\r' && c as u32 != 0xfe0f && c as u32 != 0x200d {
+            line.push(Cell { glyph: glyph(c as u32), class });
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn number(mut n: usize, digits: usize) -> Vec<Cell> {
+    let mut cells = vec![Cell { glyph: NO_GLYPH, class: GUTTER }; digits];
+    let mut i = digits;
+    while i > 0 && n > 0 {
+        i -= 1;
+        cells[i].glyph = (16 + n % 10) as u16;
+        n /= 10;
+    }
+    cells
+}
+
+/// How much of a pixel at distance `sqrt(d2)` from a circle's center is inside, of 256.
+fn inside(dx: f32, dy: f32, radius: f32) -> u32 {
+    let d = radius - (dx * dx + dy * dy).sqrt() + 0.5;
+    if d <= 0.0 {
+        0
+    } else if d >= 1.0 {
+        256
+    } else {
+        (d * 256.0) as u32
+    }
+}
+
+/// A shadow's darkness along one axis, of 256: 0 far outside `from..to`, 256 well inside.
+fn soften(size: usize, from: usize, to: usize) -> Vec<u32> {
+    let mut v = vec![0u32; size];
+    for i in 0..size {
+        let a = (i + SOFT) as f32 - from as f32;
+        let b = (to + SOFT) as f32 - i as f32;
+        let near = if a < b { a } else { b };
+        let mut t = near / (2 * SOFT) as f32;
+        if t < 0.0 {
+            t = 0.0;
+        }
+        if t > 1.0 {
+            t = 1.0;
+        }
+        v[i] = (t * t * (3.0 - 2.0 * t) * 256.0) as u32;
+    }
+    v
+}
+
+fn draw(row: &mut [u8], x: usize, cells: &[Cell], line_y: usize, ink: &[[u8; 3]]) {
+    for i in 0..cells.len() {
+        let cell = cells[i];
+        if cell.glyph == NO_GLYPH {
+            continue;
+        }
+        let from = cell.glyph as usize * (CELL_W / 2 * CELL_H) + line_y * (CELL_W / 2);
+        let bits = &ATLAS[from..from + CELL_W / 2];
+        let colors = &ink[cell.class as usize * 16..cell.class as usize * 16 + 16];
+        let left = 3 * (x + i * CELL_W);
+        let out = &mut row[left..left + 3 * CELL_W];
+        for k in 0..CELL_W / 2 {
+            let b = bits[k];
+            if b == 0 {
+                continue;
+            }
+            let p = colors[(b >> 4) as usize];
+            let q = colors[(b & 15) as usize];
+            let o = 6 * k;
+            out[o] = p[0];
+            out[o + 1] = p[1];
+            out[o + 2] = p[2];
+            out[o + 3] = q[0];
+            out[o + 4] = q[1];
+            out[o + 5] = q[2];
+        }
+    }
+}
+
+pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> Vec<u8> {
+    let lines = layout(text, classes);
+    let mut columns = 0;
+    for i in 0..lines.len() {
+        if lines[i].len() > columns {
+            columns = lines[i].len();
+        }
+    }
+    let mut titles = layout(&options.title, &[]);
+    let mut title = titles.swap_remove(0);
+    title.truncate(columns.max(30) - 14);
+    for i in 0..title.len() {
+        title[i].class = TITLE;
+    }
+    let mut digits = 0;
+    let mut n = options.first + lines.len() - 1;
+    while options.numbers && n > 0 {
+        digits += 1;
+        n /= 10;
+    }
+    let gutter = if options.numbers { (digits + 2) * CELL_W } else { 0 };
+
+    let pad = options.padding;
+    let bar = if options.bar { BAR } else { INSET };
+    let win_w = 2 * INSET + gutter + columns.max(30) * CELL_W;
+    let win_h = bar + lines.len() * LINE_H + INSET;
+    let width = win_w + 2 * pad;
+    let height = win_h + 2 * pad;
+
+    // The background depends only on x + y, so each row is a slice of this.
+    let steps = width + height;
+    let mut gradient: Vec<u8> = Vec::with_capacity(3 * steps);
+    let half = (steps / 2) as u32;
+    for t in 0..steps as u32 {
+        for k in 0..3 {
+            gradient.push(if t < half {
+                mix(channel(theme.from, k), channel(theme.middle, k), t, half)
+            } else {
+                mix(channel(theme.middle, k), channel(theme.to, k), t - half, steps as u32 - half)
+            });
+        }
+    }
+    let window = [channel(theme.window, 0) as u8, channel(theme.window, 1) as u8, channel(theme.window, 2) as u8];
+    let mut ink: Vec<[u8; 3]> = Vec::with_capacity(16 * CLASSES);
+    for class in 0..CLASSES {
+        for level in 0..16u32 {
+            let mut p = [0u8; 3];
+            for k in 0..3 {
+                p[k] = mix(channel(theme.window, k), channel(theme.ink[class], k), level, 15);
+            }
+            ink.push(p);
+        }
+    }
+    let mut blank: Vec<u8> = Vec::with_capacity(3 * win_w);
+    for _ in 0..win_w {
+        blank.extend_from_slice(&window);
+    }
+    let shade_x = soften(width, pad, pad + win_w);
+    let shade_y = soften(height, pad + DROP, pad + DROP + win_h);
+
+    let mut png = Encoder::new(width, height);
+    let mut row = vec![0u8; 3 * width];
+    let right = pad + win_w;
+    for y in 0..height {
+        let in_window = y >= pad && y < pad + win_h;
+        let wy = if in_window { y - pad } else { 0 };
+        // How far this row is into a rounded corner, from the window's nearer edge.
+        let edge = if wy < win_h - 1 - wy { wy } else { win_h - 1 - wy };
+        let round = if in_window && edge < RADIUS { RADIUS } else { 0 };
+
+        row.copy_from_slice(&gradient[3 * y..3 * (y + width)]);
+        if options.shadow && shade_y[y] > 0 {
+            let dark = shade_y[y] * DARK / 256;
+            let from = pad.saturating_sub(SOFT);
+            let to = if right + SOFT < width { right + SOFT } else { width };
+            let mut x = from;
+            while x < to {
+                if in_window && x == pad + round {
+                    x = right - round;
+                }
+                let light = 256 - (dark * shade_x[x] >> 8);
+                let p = &mut row[3 * x..3 * x + 3];
+                p[0] = (p[0] as u32 * light >> 8) as u8;
+                p[1] = (p[1] as u32 * light >> 8) as u8;
+                p[2] = (p[2] as u32 * light >> 8) as u8;
+                x += 1;
+            }
+        }
+        if in_window {
+            row[3 * (pad + round)..3 * (right - round)].copy_from_slice(&blank[0..3 * (win_w - 2 * round)]);
+            for i in 0..round {
+                let r = RADIUS as f32;
+                let cover = inside(r - i as f32 - 0.5, r - edge as f32 - 0.5, r);
+                for side in 0..2 {
+                    let x = if side == 0 { pad + i } else { right - 1 - i };
+                    for k in 0..3 {
+                        row[3 * x + k] = mix(row[3 * x + k] as u32, window[k] as u32, cover, 256);
+                    }
+                }
+            }
+            if options.bar && wy < BAR {
+                let middle = 40.0;
+                if wy >= 27 && wy < 53 {
+                    let lights = [0xff5f57u32, 0xfebc2e, 0x28c840];
+                    for light in 0..3 {
+                        let center = pad + INSET + 12 + light * 40;
+                        for x in center - 13..center + 13 {
+                            let cover = inside(x as f32 + 0.5 - center as f32, wy as f32 + 0.5 - middle, 12.0);
+                            for k in 0..3 {
+                                row[3 * x + k] = mix(window[k] as u32, channel(lights[light], k), cover, 256);
+                            }
+                        }
+                    }
+                }
+                let top = (BAR - CELL_H) / 2;
+                if wy >= top && wy < top + CELL_H {
+                    let x = pad + (win_w - title.len() * CELL_W) / 2;
+                    draw(&mut row, x, &title, wy - top, &ink);
+                }
+            } else if wy >= bar && wy < win_h - INSET {
+                let line = (wy - bar) / LINE_H;
+                let line_y = (wy - bar) % LINE_H;
+                if line_y < CELL_H {
+                    if options.numbers {
+                        draw(&mut row, pad + INSET, &number(options.first + line, digits), line_y, &ink);
+                    }
+                    draw(&mut row, pad + INSET + gutter, &lines[line], line_y, &ink);
+                }
+            }
+        }
+        png.row(&row);
+    }
+    png.finish()
+}

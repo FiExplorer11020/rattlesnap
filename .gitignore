@@ -1,0 +1,6 @@
+/rattlesnap
+/snap-rustc
+.toolchain/
+/*.png
+/out/
+__pycache__/
