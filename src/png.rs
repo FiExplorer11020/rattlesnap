@@ -9,8 +9,8 @@
 //! above moved by one pixel (which is where a 45 degree gradient repeats) before its hash table.
 
 const WINDOW: usize = 32768;
-const BATCH: usize = 98304;
-const MAX_TOKENS: usize = 32768;
+const BATCH: usize = 32768;
+const MAX_TOKENS: usize = 16384;
 const HASH_BITS: u32 = 13;
 const MATCH: u32 = 0x8000_0000;
 const HIGH: u64 = 0x8080_8080_8080_8080;
@@ -60,6 +60,17 @@ fn difference(x: &[u8], y: &[u8], out: &mut [u8]) {
     }
 }
 
+/// The sum of eight bytes, and their sum with weights from 8 down to 1.
+fn sums(x: u64) -> (u64, u64) {
+    // Bytes 0, 2, 4, 6 and 1, 3, 5, 7 in lanes of 16 bits. The top lane of each product is
+    // a sum of the bytes, plain or weighted.
+    let even = x & 0x00ff_00ff_00ff_00ff;
+    let odd = x >> 8 & 0x00ff_00ff_00ff_00ff;
+    let plain = (even + odd).wrapping_mul(0x0001_0001_0001_0001) >> 48;
+    let weighted = (even.wrapping_mul(0x0008_0006_0004_0002) >> 48) + (odd.wrapping_mul(0x0007_0005_0003_0001) >> 48);
+    (plain, weighted)
+}
+
 fn log2(v: u32) -> u32 {
     31 - v.leading_zeros()
 }
@@ -89,27 +100,35 @@ fn distance_code(d: u32) -> (usize, u32, u32) {
 
 struct Bits {
     out: Vec<u8>,
+    /// Whole bytes written. `out` is longer, so that eight bytes can always be stored.
+    at: usize,
     acc: u64,
     count: u32,
 }
 
 impl Bits {
-    fn put(&mut self, value: u32, n: u32) {
-        self.acc |= (value as u64) << self.count;
+    /// Adds up to 56 bits.
+    fn put(&mut self, value: u64, n: u32) {
+        self.acc |= value << self.count;
         self.count += n;
-        if self.count >= 32 {
-            self.out.extend_from_slice(&(self.acc as u32).to_le_bytes());
-            self.acc >>= 32;
-            self.count -= 32;
+        let at = self.at;
+        if at + 8 > self.out.len() {
+            self.out.resize(2 * self.out.len(), 0);
         }
+        self.out[at..at + 8].copy_from_slice(&self.acc.to_le_bytes());
+        self.at = at + (self.count >> 3) as usize;
+        self.acc >>= self.count & 56;
+        self.count &= 7;
     }
 
+    /// Ends the last byte.
     fn finish(&mut self) {
-        while self.count > 0 {
-            self.out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.count = if self.count > 8 { self.count - 8 } else { 0 };
+        if self.count > 0 {
+            self.at += 1;
         }
+        self.out.truncate(self.at);
+        self.acc = 0;
+        self.count = 0;
     }
 }
 
@@ -227,6 +246,8 @@ pub struct Encoder {
     table: Vec<u32>,
     tokens: Vec<u32>,
     lit_freq: Vec<u32>,
+    /// By length of match.
+    len_freq: Vec<u32>,
     dist_freq: Vec<u32>,
     stride: usize,
     adler_a: u64,
@@ -295,12 +316,13 @@ fn crc32(t: &[u32], data: &[u8]) -> u32 {
 impl Encoder {
     pub fn new(width: usize) -> Encoder {
         Encoder {
-            bits: Bits { out: Vec::with_capacity(1 << 17), acc: 0, count: 0 },
+            bits: Bits { out: vec![0u8; 1 << 15], at: 0, acc: 0, count: 0 },
             buf: Vec::with_capacity(WINDOW + BATCH + 3 * width + 1),
             above: vec![0u8; 3 * width],
             table: vec![0u32; 1 << HASH_BITS],
             tokens: Vec::with_capacity(MAX_TOKENS + 8),
             lit_freq: vec![0u32; 286],
+            len_freq: vec![0u32; 259],
             dist_freq: vec![0u32; 30],
             stride: 3 * width + 1,
             adler_a: 1,
@@ -338,17 +360,50 @@ impl Encoder {
                 self.zeros(a - done);
                 from = self.buf.len();
             }
-            let at = self.buf.len();
-            self.buf.resize(at + b - a, 0);
-            difference(&px[a..b], &self.above[a..b], &mut self.buf[at..at + b - a]);
-            self.above[a..b].copy_from_slice(&px[a..b]);
-            self.sum(at);
+            self.change(&px[a..b], a);
             done = b;
         }
         self.tokenize(from);
         if done < px.len() {
             self.zeros(px.len() - done);
         }
+    }
+
+    /// Adds the difference to the row above, whose bytes start at `from` there, and updates that
+    /// row and the checksum. Where nothing changed there is nothing to do.
+    fn change(&mut self, px: &[u8], from: usize) {
+        let n = px.len();
+        let at = self.buf.len();
+        self.buf.resize(at + n, 0);
+        let out = &mut self.buf[at..at + n];
+        let above = &mut self.above[from..from + n];
+        let mut a = self.adler_a;
+        let mut b = self.adler_b;
+        let mut i = 0;
+        while i + 8 <= n {
+            let x = load64(px, i);
+            let y = load64(above, i);
+            b += 8 * a;
+            if x != y {
+                let d = ((x | HIGH) - (y & !HIGH)) ^ ((x ^ !y) & HIGH);
+                out[i..i + 8].copy_from_slice(&d.to_le_bytes());
+                above[i..i + 8].copy_from_slice(&x.to_le_bytes());
+                let (plain, weighted) = sums(d);
+                a += plain;
+                b += weighted;
+            }
+            i += 8;
+        }
+        while i < n {
+            let d = px[i].wrapping_sub(above[i]);
+            out[i] = d;
+            above[i] = px[i];
+            a += d as u64;
+            b += a;
+            i += 1;
+        }
+        self.adler_a = a % 65521;
+        self.adler_b = b % 65521;
     }
 
     fn begin(&mut self, filter: u8) {
@@ -381,12 +436,9 @@ impl Encoder {
             let x = load64(bytes, i);
             b += 8 * a;
             if x != 0 {
-                // Bytes 0, 2, 4, 6 and 1, 3, 5, 7 in lanes of 16 bits. The top lane of each
-                // product is a sum of the bytes, plain or weighted.
-                let even = x & 0x00ff_00ff_00ff_00ff;
-                let odd = x >> 8 & 0x00ff_00ff_00ff_00ff;
-                a += (even + odd).wrapping_mul(0x0001_0001_0001_0001) >> 48;
-                b += (even.wrapping_mul(0x0008_0006_0004_0002) >> 48) + (odd.wrapping_mul(0x0007_0005_0003_0001) >> 48);
+                let (plain, weighted) = sums(x);
+                a += plain;
+                b += weighted;
             }
             i += 8;
         }
@@ -429,7 +481,7 @@ impl Encoder {
 
     fn pair(&mut self, len: usize, dist: usize) {
         self.tokens.push(MATCH | (len as u32) << 15 | (dist as u32 - 1));
-        self.lit_freq[length_code(len as u32).0] += 1;
+        self.len_freq[len] += 1;
         self.dist_freq[distance_code(dist as u32 - 1).0] += 1;
         if self.tokens.len() >= MAX_TOKENS {
             self.block(false);
@@ -438,7 +490,13 @@ impl Encoder {
 
     /// Turns what follows `from` in the buffer into tokens.
     fn tokenize(&mut self, from: usize) {
-        let end = self.buf.len();
+        // Taken out while in use, so that the loop works on plain local slices.
+        let whole = std::mem::take(&mut self.buf);
+        let mut table = std::mem::take(&mut self.table);
+        let stride = self.stride;
+        let slanted = self.slanted && whole.len() > stride && stride <= WINDOW;
+        let buf = &whole[0..whole.len()];
+        let end = buf.len();
         let mut i = from;
         while i < end {
             let max = if end - i < 258 { end - i } else { 258 };
@@ -446,33 +504,33 @@ impl Encoder {
             let mut dist = 0;
             if max >= 4 {
                 // Four equal bytes are the least that pays, so test those before counting.
-                let here = load32(&self.buf, i);
-                if i >= 1 && load32(&self.buf, i - 1) == here {
-                    best = agree(&self.buf, i - 1, i, max);
+                let here = load32(buf, i);
+                if i >= 1 && load32(buf, i - 1) == here {
+                    best = agree(buf, i - 1, i, max);
                     dist = 1;
                 }
-                if self.slanted && best < 32 && i >= self.stride && self.stride <= WINDOW {
-                    if load32(&self.buf, i - self.stride) == here {
-                        let above = agree(&self.buf, i - self.stride, i, max);
+                if slanted && best < 32 && i >= stride {
+                    if load32(buf, i - stride) == here {
+                        let above = agree(buf, i - stride, i, max);
                         if above > best {
                             best = above;
-                            dist = self.stride;
+                            dist = stride;
                         }
                     }
-                    if best < 32 && load32(&self.buf, i + 3 - self.stride) == here {
-                        let shifted = agree(&self.buf, i + 3 - self.stride, i, max);
+                    if best < 32 && load32(buf, i + 3 - stride) == here {
+                        let shifted = agree(buf, i + 3 - stride, i, max);
                         if shifted > best {
                             best = shifted;
-                            dist = self.stride - 3;
+                            dist = stride - 3;
                         }
                     }
                 }
                 if best < 16 {
                     let h = (here.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize;
-                    let seen = self.table[h] as usize;
-                    self.table[h] = i as u32 + 1;
-                    if seen > 0 && i + 1 - seen <= WINDOW && load32(&self.buf, seen - 1) == here {
-                        let found = agree(&self.buf, seen - 1, i, max);
+                    let seen = table[h] as usize;
+                    table[h] = i as u32 + 1;
+                    if seen > 0 && i + 1 - seen <= WINDOW && load32(buf, seen - 1) == here {
+                        let found = agree(buf, seen - 1, i, max);
                         if found > best {
                             best = found;
                             dist = i + 1 - seen;
@@ -484,14 +542,20 @@ impl Encoder {
                 self.pair(best, dist);
                 i += best;
             } else {
-                self.literal(self.buf[i]);
+                self.literal(buf[i]);
                 i += 1;
             }
         }
+        self.buf = whole;
+        self.table = table;
     }
 
     fn block(&mut self, last: bool) {
         self.lit_freq[256] = 1;
+        for len in 3..259 {
+            self.lit_freq[length_code(len as u32).0] += self.len_freq[len];
+            self.len_freq[len] = 0;
+        }
         let lit = code_lengths(&self.lit_freq, 15);
         let mut dist = code_lengths(&self.dist_freq, 15);
         let mut lits = 286;
@@ -549,34 +613,40 @@ impl Encoder {
         }
         self.bits.put(if last { 1 } else { 0 }, 1);
         self.bits.put(2, 2);
-        self.bits.put(lits as u32 - 257, 5);
-        self.bits.put(dists as u32 - 1, 5);
-        self.bits.put(cls as u32 - 4, 4);
+        self.bits.put(lits as u64 - 257, 5);
+        self.bits.put(dists as u64 - 1, 5);
+        self.bits.put(cls as u64 - 4, 4);
         for k in 0..cls {
-            self.bits.put(cl[ORDER[k]] as u32, 3);
+            self.bits.put(cl[ORDER[k]] as u64, 3);
         }
         for k in 0..packed.len() {
             let (symbol, value, n) = packed[k];
-            self.bits.put(cl_codes[symbol], cl[symbol] as u32);
+            self.bits.put(cl_codes[symbol] as u64, cl[symbol] as u32);
             if n > 0 {
-                self.bits.put(value, n);
+                self.bits.put(value as u64, n);
             }
         }
         let lit_codes = codes(&lit);
         let dist_codes = codes(&dist);
+        // Every length's code and extra bits as one value, and its number of bits.
+        let mut lens = [(0u64, 0u32); 259];
+        for len in 3..259 {
+            let (s, n, v) = length_code(len as u32);
+            lens[len] = ((lit_codes[s] | v << lit[s] as u32) as u64, lit[s] as u32 + n);
+        }
         for k in 0..self.tokens.len() {
             let t = self.tokens[k];
             if t & MATCH == 0 {
-                let s = t as usize;
-                self.bits.put(lit_codes[s], lit[s] as u32);
+                let s = (t & 255) as usize;
+                self.bits.put(lit_codes[s] as u64, lit[s] as u32);
             } else {
-                let (s, n, v) = length_code(t >> 15 & 0x1ff);
-                self.bits.put(lit_codes[s] | v << lit[s] as u32, lit[s] as u32 + n);
+                let (len, bits) = lens[(t >> 15 & 0x1ff) as usize];
                 let (s, n, v) = distance_code(t & 0x7fff);
-                self.bits.put(dist_codes[s] | v << dist[s] as u32, dist[s] as u32 + n);
+                let far = (dist_codes[s] | v << dist[s] as u32) as u64;
+                self.bits.put(len | far << bits, bits + dist[s] as u32 + n);
             }
         }
-        self.bits.put(lit_codes[256], lit[256] as u32);
+        self.bits.put(lit_codes[256] as u64, lit[256] as u32);
         self.tokens.clear();
         for k in 0..self.lit_freq.len() {
             self.lit_freq[k] = 0;
