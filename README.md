@@ -72,7 +72,7 @@ scripts/build.sh
 
 The first script downloads [an unofficial build of Rattle](https://github.com/oh-meh/rattle-unofficial-build) and checks its hash, which [several people got independently](https://github.com/anthropics/rattle/issues/13) from Anthropic's source. The second makes `./rattlesnap`.
 
-On other systems, `rustc --edition 2024 -O -o rattlesnap src/main.rs` builds the same source: it stays in the part of Rattle that is also Rust. The tests check that both programs write the same bytes.
+On other systems, `rustc --edition 2024 -O -o rattlesnap src/main.rs` builds the same source: it stays in the part of Rattle that is also Rust. That gives you a Rust program, and the tests check that it writes the same bytes. They run it on Linux and macOS.
 
 ## What it is not
 
@@ -85,4 +85,4 @@ It was written with Claude Code.
 
 ## License
 
-[MIT](LICENSE). The font is [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the [SIL Open Font License](assets/JetBrainsMono-OFL.txt).
+[MIT](LICENSE). The font is [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the [SIL Open Font License](assets/JetBrainsMono-OFL.txt). The code in `tests/samples/at.rt`, which the theme pictures show, is adapted from [Rattle's README](https://github.com/anthropics/rattle), under the Apache License 2.0.
