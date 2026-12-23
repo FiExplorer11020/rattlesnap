@@ -19,7 +19,8 @@ jobs:
           sudo apt-get update -qq; sudo apt-get install -qq fonts-dejavu-core libfontconfig1-dev libharfbuzz-dev libexpat1-dev libxcb-composite0-dev >/dev/null
           (go install github.com/charmbracelet/freeze@latest && sudo cp ~/go/bin/freeze /usr/local/bin/) &
           (cargo install --locked --quiet silicon && sudo cp ~/.cargo/bin/silicon /usr/local/bin/) &
-          (cd bench && npm init -y >/dev/null && npm i --silent carbon-now-cli playwright highlight.js && npx playwright install --with-deps chromium >/dev/null; for d in $(find node_modules -path '*playwright*' -name cli.js -maxdepth 6); do node $d install chromium >/dev/null 2>&1; done) &
+          # carbon-now-cli installs its own browsers when it is installed.
+          (cd bench && npm init -y >/dev/null && npm i --no-fund --no-audit carbon-now-cli playwright highlight.js && npx playwright install chromium) &
           wait
       - run: bench/run.sh
       - uses: actions/upload-artifact@v4
