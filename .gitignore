@@ -4,3 +4,6 @@
 /*.png
 /out/
 __pycache__/
+bench/node_modules/
+bench/package*.json
+bench/out/

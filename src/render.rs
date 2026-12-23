@@ -162,6 +162,21 @@ fn draw(row: &mut [u8], x: usize, cells: &[Cell], line_y: usize, ink: &[[u8; 3]]
     }
 }
 
+/// Darkens pixels by `dark` where the shadow is full.
+fn shade(px: &mut [u8], full: &[u32], dark: u32) {
+    let mut at = 0;
+    for x in 0..full.len() {
+        let light = 256 - (dark * full[x] >> 8);
+        // All three channels in one multiplication, 16 bits apart.
+        let p = &mut px[at..at + 3];
+        let v = (p[0] as u64 | (p[1] as u64) << 16 | (p[2] as u64) << 32) * light as u64;
+        p[0] = (v >> 8) as u8;
+        p[1] = (v >> 24) as u8;
+        p[2] = (v >> 40) as u8;
+        at += 3;
+    }
+}
+
 pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> Vec<u8> {
     let lines = layout(text, classes);
     let mut columns = 0;
@@ -237,17 +252,11 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
             let dark = shade_y[y] * DARK / 256;
             let from = pad.saturating_sub(SOFT);
             let to = if right + SOFT < width { right + SOFT } else { width };
-            let mut x = from;
-            while x < to {
-                if in_window && x == pad + round {
-                    x = right - round;
-                }
-                let light = 256 - (dark * shade_x[x] >> 8);
-                let p = &mut row[3 * x..3 * x + 3];
-                p[0] = (p[0] as u32 * light >> 8) as u8;
-                p[1] = (p[1] as u32 * light >> 8) as u8;
-                p[2] = (p[2] as u32 * light >> 8) as u8;
-                x += 1;
+            // Inside the window only the rounded corners show it.
+            let stop = if in_window { pad + round } else { to };
+            shade(&mut row[3 * from..3 * stop], &shade_x[from..stop], dark);
+            if in_window {
+                shade(&mut row[3 * (right - round)..3 * to], &shade_x[right - round..to], dark);
             }
         }
         if in_window {

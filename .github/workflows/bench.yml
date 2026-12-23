@@ -1,0 +1,27 @@
+name: bench
+on:
+  workflow_dispatch:
+  push:
+    paths: ["bench/**", ".github/workflows/bench.yml"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - run: scripts/toolchain.sh && scripts/build.sh
+      - name: Rivals
+        run: |
+          sudo apt-get update -qq; sudo apt-get install -qq fonts-dejavu-core libfontconfig1-dev libharfbuzz-dev libexpat1-dev libxcb-composite0-dev >/dev/null
+          (go install github.com/charmbracelet/freeze@latest && sudo cp ~/go/bin/freeze /usr/local/bin/) &
+          (cargo install --locked --quiet silicon && sudo cp ~/.cargo/bin/silicon /usr/local/bin/) &
+          (cd bench && npm init -y >/dev/null && npm i --silent carbon-now-cli playwright highlight.js && npx playwright install --with-deps chromium >/dev/null; for d in $(find node_modules -path '*playwright*' -name cli.js -maxdepth 6); do node $d install chromium >/dev/null 2>&1; done) &
+          wait
+      - run: bench/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: bench, path: bench/out }

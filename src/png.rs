@@ -37,6 +37,11 @@ fn agree(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
     n
 }
 
+/// Whether the 64 bytes at `i` equal those three before them.
+fn flat(px: &[u8], i: usize) -> bool {
+    px[i..i + 64] == px[i - 3..i + 61]
+}
+
 fn log2(v: u32) -> u32 {
     31 - v.leading_zeros()
 }
@@ -302,6 +307,15 @@ impl Encoder {
                 b += a;
             }
             while i + 8 <= n {
+                // Flat areas, 64 bytes at a time. Zeros add nothing to `a`.
+                while i + 64 <= n && flat(px, i) {
+                    out[i..i + 64].copy_from_slice(&[0; 64]);
+                    b += 64 * a;
+                    i += 64;
+                }
+                if i + 8 > n {
+                    break;
+                }
                 let x = load64(px, i);
                 let y = load64(px, i - 3);
                 if x == y {
@@ -341,27 +355,33 @@ impl Encoder {
             let mut best = 0;
             let mut dist = 0;
             if max >= 4 {
-                if i >= 1 {
+                // Four equal bytes are the least that pays, so test those before counting.
+                let here = load32(&self.buf, i);
+                if i >= 1 && load32(&self.buf, i - 1) == here {
                     best = agree(&self.buf, i - 1, i, max);
                     dist = 1;
                 }
                 if best < 32 && i >= self.stride && self.stride <= WINDOW {
-                    let above = agree(&self.buf, i - self.stride, i, max);
-                    if above > best {
-                        best = above;
-                        dist = self.stride;
+                    if load32(&self.buf, i - self.stride) == here {
+                        let above = agree(&self.buf, i - self.stride, i, max);
+                        if above > best {
+                            best = above;
+                            dist = self.stride;
+                        }
                     }
-                    let shifted = agree(&self.buf, i + 3 - self.stride, i, max);
-                    if shifted > best {
-                        best = shifted;
-                        dist = self.stride - 3;
+                    if best < 32 && load32(&self.buf, i + 3 - self.stride) == here {
+                        let shifted = agree(&self.buf, i + 3 - self.stride, i, max);
+                        if shifted > best {
+                            best = shifted;
+                            dist = self.stride - 3;
+                        }
                     }
                 }
                 if best < 16 {
-                    let h = (load32(&self.buf, i).wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize;
+                    let h = (here.wrapping_mul(0x9e37_79b1) >> (32 - HASH_BITS)) as usize;
                     let seen = self.table[h] as usize;
                     self.table[h] = i as u32 + 1;
-                    if seen > 0 && i + 1 - seen <= WINDOW {
+                    if seen > 0 && i + 1 - seen <= WINDOW && load32(&self.buf, seen - 1) == here {
                         let found = agree(&self.buf, seen - 1, i, max);
                         if found > best {
                             best = found;
@@ -370,7 +390,7 @@ impl Encoder {
                     }
                 }
             }
-            if best >= 4 || (best == 3 && dist < 4096) {
+            if best >= 4 {
                 self.tokens.push(MATCH | (best as u32) << 15 | (dist as u32 - 1));
                 self.lit_freq[length_code(best as u32).0] += 1;
                 self.dist_freq[distance_code(dist as u32 - 1).0] += 1;
