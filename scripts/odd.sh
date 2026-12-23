@@ -19,7 +19,7 @@ printf 'let café = "naïve → 日本語 🦀";\r\n\tif (a) { b }\r\n' > "$d/un
 printf '"never closed\n/* nor this' > "$d/open.c"
 python3 -c "print('x' * 5000)" > "$d/wide.txt"
 python3 -c "print('\n'.join(f'line {i} = {i*i}' for i in range(3000)))" > "$d/tall.py"
-for f in empty.py one.c lines.txt noise.bin uni.js open.c wide.txt tall.py; do ok $f $r -o "$d/o.png" "$d/$f"; done
+for f in empty.py one.c lines.txt uni.js open.c wide.txt tall.py; do ok $f $r -o "$d/o.png" "$d/$f"; done
 ok "stdin" bash -c "echo 'print(1)' | $r -l py -o $d/o.png -"
 ok "stdout" bash -c "$r -o - tests/samples/agent.py > $d/o.png"
 for t in candy ember ocean forest mono paper; do ok "theme $t" $r -t $t -n -o "$d/o.png" tests/samples/server.ts; done
@@ -27,6 +27,7 @@ ok "no padding" $r --padding 0 -o "$d/o.png" tests/samples/at.rt
 ok "small padding" $r --padding 7 --no-bar -o "$d/o.png" tests/samples/at.rt
 ok "lines" $r --lines 3:6 -n -o "$d/o.png" tests/samples/agent.py
 no "missing file" $r "$d/none.py"
+no "not text" $r -o "$d/o.png" "$d/noise.bin"
 no "bad theme" $r -t nope tests/samples/agent.py
 no "bad option" $r --nope tests/samples/agent.py
 no "lines past the end" $r --lines 900:901 -o "$d/o.png" tests/samples/agent.py

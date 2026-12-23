@@ -25,6 +25,10 @@ jobs:
           python3 -c "
           import glob; from PIL import Image
           for p in sorted(glob.glob('*.png')): im=Image.open(p); im.load(); print(p, im.size)"
+      - name: Pictures of the themes
+        run: |
+          for t in candy ember ocean forest mono paper; do ./rattlesnap -t $t --padding 72 --title $t -o theme-$t.png tests/samples/at.rt; done
+          ./rattlesnap -n -o unicode.png tests/samples/unicode.js
       - name: Odd inputs
         run: scripts/odd.sh
       - name: Profile
