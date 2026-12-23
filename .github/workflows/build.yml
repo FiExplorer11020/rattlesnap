@@ -9,14 +9,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Same source with rustc (diagnostics and a reference)
-        if: always()
-        run: rustc --edition 2024 -O -A warnings -o snap-rustc src/main.rs && ./snap-rustc --time -o rustc.png src/png.rs
-      - name: Toolchain
-        if: always()
-        run: scripts/toolchain.sh
-      - name: Rattle
-        if: always()
-        run: scripts/build.sh && ./rattlesnap --time -o rattle.png src/png.rs && cmp rattle.png rustc.png && ./rattlesnap --time --lines 20:45 -n -o small.png src/lang.rs
+        run: rustc --edition 2024 -O -A warnings -o snap-rustc src/main.rs
+      - run: scripts/toolchain.sh
+      - run: scripts/build.sh
+      - name: Pictures, and the same bytes from both compilers
+        run: |
+          for f in agent.py server.ts at.rt long.rs; do
+            ./rattlesnap --time -o $f.png tests/samples/$f; ./snap-rustc -o r.png tests/samples/$f; cmp $f.png r.png
+            python3 scripts/time.py 100 ./rattlesnap -o /dev/null tests/samples/$f
+            python3 scripts/time.py 100 ./rattlesnap --no-shadow -o /dev/null tests/samples/$f
+            python3 scripts/time.py 100 ./snap-rustc -o /dev/null tests/samples/$f
+          done
+          python3 scripts/time.py 100 ./rattlesnap --version; python3 scripts/time.py 100 /bin/true
+          rm r.png; python3 -c "import PIL" 2>/dev/null || pip install -q pillow
+          python3 -c "
+          import glob; from PIL import Image
+          for p in sorted(glob.glob('*.png')): im=Image.open(p); im.load(); print(p, im.size)"
+      - name: Profile
+        continue-on-error: true
+        run: |
+          sudo apt-get install -qq linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || true
+          sudo sysctl -qw kernel.perf_event_paranoid=-1
+          perf record -q -F 20000 -o p.data -- bash -c 'for i in $(seq 200); do ./rattlesnap -o /dev/null tests/samples/agent.py; done' >/dev/null 2>&1; perf report -i p.data --comm rattlesnap --stdio 2>/dev/null | grep -v '^#' | grep . | head -25
       - uses: actions/upload-artifact@v4
         if: always()
         with:
