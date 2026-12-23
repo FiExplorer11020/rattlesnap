@@ -44,3 +44,11 @@ jobs:
           path: |
             *.png
             rattlesnap
+  elsewhere:
+    # The same source with rustc, where Rattle has no target.
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --edition 2024 -O -A warnings -o rattlesnap src/main.rs
+      - run: ./rattlesnap --time -o demo.png tests/samples/agent.py && file demo.png && shasum -a 256 demo.png

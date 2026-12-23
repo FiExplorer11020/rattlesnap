@@ -7,3 +7,4 @@ __pycache__/
 bench/node_modules/
 bench/package*.json
 bench/out/
+/out_v*/
