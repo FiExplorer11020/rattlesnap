@@ -20,7 +20,7 @@ jobs:
             python3 scripts/time.py 100 ./rattlesnap --no-shadow -o /dev/null tests/samples/$f
             python3 scripts/time.py 100 ./snap-rustc -o /dev/null tests/samples/$f
           done
-          python3 scripts/time.py 100 ./rattlesnap --version; python3 scripts/time.py 100 /bin/true
+          lscpu | grep 'Model name'; python3 scripts/time.py 100 taskset -c 0 ./rattlesnap -o /dev/null tests/samples/agent.py; python3 scripts/time.py 100 ./rattlesnap --version; python3 scripts/time.py 100 /bin/true
           rm r.png; python3 -c "import PIL" 2>/dev/null || pip install -q pillow
           python3 -c "
           import glob; from PIL import Image

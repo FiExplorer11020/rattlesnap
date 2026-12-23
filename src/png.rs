@@ -1,5 +1,8 @@
 //! A streaming PNG encoder for flat, mostly empty pictures.
 //!
+//! A picture is made of bands, which know nothing of each other and so can be encoded at the
+//! same time. `join` makes one ordinary PNG file of them.
+//!
 //! Rows arrive one at a time. Each names its filter, and the caller says which parts are the
 //! same as in the row above, so most of the picture is neither read nor compared: it becomes a
 //! run of zeros directly. For the rest, the matcher tries a run, the row above, and the row
@@ -216,6 +219,7 @@ fn codes(lengths: &[u8]) -> Vec<u32> {
 
 const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
+/// Encodes one band.
 pub struct Encoder {
     bits: Bits,
     buf: Vec<u8>,
@@ -227,7 +231,18 @@ pub struct Encoder {
     stride: usize,
     adler_a: u64,
     adler_b: u64,
-    length_at: usize,
+    /// Bytes before compression.
+    length: u64,
+    /// Whether to look at the row above.
+    slanted: bool,
+}
+
+/// A band's part of the compressed stream, and the checksum and number of the bytes in it.
+pub struct Band {
+    data: Vec<u8>,
+    adler_a: u64,
+    adler_b: u64,
+    length: u64,
 }
 
 fn chunk(out: &mut Vec<u8>, table: &[u32], kind: &[u8], data: &[u8]) {
@@ -278,21 +293,9 @@ fn crc32(t: &[u32], data: &[u8]) -> u32 {
 }
 
 impl Encoder {
-    pub fn new(width: usize, height: usize) -> Encoder {
-        let table = crc_tables();
-        let mut out: Vec<u8> = Vec::with_capacity(1 << 18);
-        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        let mut head: Vec<u8> = Vec::new();
-        head.extend_from_slice(&(width as u32).to_be_bytes());
-        head.extend_from_slice(&(height as u32).to_be_bytes());
-        head.extend_from_slice(&[8, 2, 0, 0, 0]);
-        chunk(&mut out, &table, b"IHDR", &head);
-        // 144 dpi: the picture is drawn at 2x.
-        chunk(&mut out, &table, b"pHYs", &[0, 0, 22, 38, 0, 0, 22, 38, 1]);
-        let length_at = out.len();
-        out.extend_from_slice(&[0, 0, 0, 0, 73, 68, 65, 84, 0x78, 0x01]);
+    pub fn new(width: usize) -> Encoder {
         Encoder {
-            bits: Bits { out, acc: 0, count: 0 },
+            bits: Bits { out: Vec::with_capacity(1 << 17), acc: 0, count: 0 },
             buf: Vec::with_capacity(WINDOW + BATCH + 3 * width + 1),
             above: vec![0u8; 3 * width],
             table: vec![0u32; 1 << HASH_BITS],
@@ -302,7 +305,8 @@ impl Encoder {
             stride: 3 * width + 1,
             adler_a: 1,
             adler_b: 0,
-            length_at,
+            length: 0,
+            slanted: true,
         }
     }
 
@@ -360,6 +364,8 @@ impl Encoder {
             }
         }
         self.buf.push(filter);
+        self.length += self.stride as u64;
+        self.slanted = filter == 1;
         self.adler_a = (self.adler_a + filter as u64) % 65521;
         self.adler_b = (self.adler_b + self.adler_a) % 65521;
     }
@@ -445,7 +451,7 @@ impl Encoder {
                     best = agree(&self.buf, i - 1, i, max);
                     dist = 1;
                 }
-                if best < 32 && i >= self.stride && self.stride <= WINDOW {
+                if self.slanted && best < 32 && i >= self.stride && self.stride <= WINDOW {
                     if load32(&self.buf, i - self.stride) == here {
                         let above = agree(&self.buf, i - self.stride, i, max);
                         if above > best {
@@ -580,20 +586,52 @@ impl Encoder {
         }
     }
 
-    /// Ends the picture and returns the file.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.block(true);
+    pub fn finish(mut self, last: bool) -> Band {
+        self.block(last);
+        if !last {
+            // An empty stored block, so that the next band starts at a whole byte.
+            self.bits.put(0, 3);
+        }
         self.bits.finish();
-        let table = crc_tables();
-        let adler = (self.adler_b << 16 | self.adler_a) as u32;
-        let mut out = self.bits.out;
-        out.extend_from_slice(&adler.to_be_bytes());
-        let at = self.length_at;
-        let len = (out.len() - at - 8) as u32;
-        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
-        let crc = crc32(&table, &out[at + 4..out.len()]);
-        out.extend_from_slice(&crc.to_be_bytes());
-        chunk(&mut out, &table, b"IEND", &[]);
-        out
+        if !last {
+            self.bits.out.extend_from_slice(&[0, 0, 0xff, 0xff]);
+        }
+        Band { data: self.bits.out, adler_a: self.adler_a, adler_b: self.adler_b, length: self.length }
     }
+}
+
+/// The file for a picture whose bands are these, from top to bottom.
+pub fn join(width: usize, height: usize, bands: &[Band]) -> Vec<u8> {
+    let table = crc_tables();
+    let mut size = 128;
+    for k in 0..bands.len() {
+        size += bands[k].data.len();
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(size);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(&(width as u32).to_be_bytes());
+    head.extend_from_slice(&(height as u32).to_be_bytes());
+    head.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, &table, b"IHDR", &head);
+    // 144 dpi: the picture is drawn at 2x.
+    chunk(&mut out, &table, b"pHYs", &[0, 0, 22, 38, 0, 0, 22, 38, 1]);
+    let at = out.len();
+    out.extend_from_slice(&[0, 0, 0, 0, 73, 68, 65, 84, 0x78, 0x01]);
+    let mut a: u64 = 1;
+    let mut b: u64 = 0;
+    for k in 0..bands.len() {
+        let band = &bands[k];
+        out.extend_from_slice(&band.data);
+        // Each band's sum started from 1. Had it started from `a`, each byte would add `a - 1`.
+        b = (b + band.adler_b + band.length % 65521 * ((a + 65520) % 65521)) % 65521;
+        a = (a + band.adler_a + 65520) % 65521;
+    }
+    out.extend_from_slice(&((b << 16 | a) as u32).to_be_bytes());
+    let len = (out.len() - at - 8) as u32;
+    out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+    let crc = crc32(&table, &out[at + 4..out.len()]);
+    out.extend_from_slice(&crc.to_be_bytes());
+    chunk(&mut out, &table, b"IEND", &[]);
+    out
 }

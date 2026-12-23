@@ -1,7 +1,8 @@
-//! Draws the window, one row of pixels at a time. No picture is ever held in memory.
+//! Draws the window, one row of pixels at a time and a band of rows on each core. The whole
+//! picture is never in memory.
 
 use crate::fontdata::{ATLAS, EXTRA};
-use crate::png::Encoder;
+use crate::png::{Band, Encoder, join};
 use crate::theme::{CLASSES, GUTTER, PLAIN, TITLE, Theme};
 
 /// Everything is at 2x: these are pixels of the file.
@@ -17,6 +18,9 @@ const DARK: u32 = 120;
 const MAX_COLUMNS: usize = 560;
 const NO_GLYPH: u16 = 0xffff;
 const TAB: usize = 4;
+/// Pixels that are worth a thread.
+const BAND: usize = 350_000;
+const MAX_BANDS: usize = 8;
 
 pub struct Options {
     pub title: String,
@@ -164,8 +168,26 @@ fn draw(row: &mut [u8], x: usize, cells: &[Cell], line_y: usize, ink: &[[u8; 3]]
 
 /// Darkens pixels by `dark` where the shadow is full.
 fn shade(px: &mut [u8], full: &[u32], dark: u32) {
+    let n = full.len();
     let mut at = 0;
-    for x in 0..full.len() {
+    let mut x = 0;
+    while x < n {
+        // In the middle the shadow is even, and eight bytes take two multiplications.
+        while x + 8 <= n && full[x] == 256 && full[x + 7] == 256 {
+            let light = 256 - dark as u64;
+            for _ in 0..3 {
+                let p = &mut px[at..at + 8];
+                let v = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                let low = ((v & 0x00ff_00ff_00ff_00ff) * light) >> 8 & 0x00ff_00ff_00ff_00ff;
+                let high = ((v >> 8 & 0x00ff_00ff_00ff_00ff) * light) & 0xff00_ff00_ff00_ff00;
+                p.copy_from_slice(&(low | high).to_le_bytes());
+                at += 8;
+            }
+            x += 8;
+        }
+        if x == n {
+            break;
+        }
         let light = 256 - (dark * full[x] >> 8);
         // All three channels in one multiplication, 16 bits apart.
         let p = &mut px[at..at + 3];
@@ -174,6 +196,7 @@ fn shade(px: &mut [u8], full: &[u32], dark: u32) {
         p[1] = (v >> 24) as u8;
         p[2] = (v >> 40) as u8;
         at += 3;
+        x += 1;
     }
 }
 
@@ -237,11 +260,74 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
     let shade_x = soften(width, pad, pad + win_w);
     let shade_y = soften(height, pad + DROP, pad + DROP + win_h);
 
-    let mut png = Encoder::new(width, height);
+    let scene = Scene {
+        options, lines, title, digits, gutter, bar, win_w, win_h, width, height, gradient, window, ink, blank, shade_x, shade_y,
+    };
+    // The number of bands depends on the picture alone, so the file is the same on any machine.
+    let count = (width * height / BAND).max(1).min(MAX_BANDS);
+    let mut bands: Vec<Option<Band>> = Vec::new();
+    for _ in 0..count {
+        bands.push(None);
+    }
+    std::thread::scope(|scope| {
+        let scene = &scene;
+        let mut k = 0;
+        for slot in bands.iter_mut() {
+            let from = height * k / count;
+            let to = height * (k + 1) / count;
+            k += 1;
+            if k == count {
+                *slot = Some(draw_band(scene, from, to));
+            } else {
+                scope.spawn(move || {
+                    *slot = Some(draw_band(scene, from, to));
+                });
+            }
+        }
+    });
+    let mut done: Vec<Band> = Vec::new();
+    for band in bands {
+        if let Some(band) = band {
+            done.push(band);
+        }
+    }
+    join(width, height, &done)
+}
+
+/// What every band needs.
+struct Scene<'a> {
+    options: &'a Options,
+    lines: Vec<Vec<Cell>>,
+    title: Vec<Cell>,
+    digits: usize,
+    gutter: usize,
+    bar: usize,
+    win_w: usize,
+    win_h: usize,
+    width: usize,
+    height: usize,
+    gradient: Vec<u8>,
+    window: [u8; 3],
+    ink: Vec<[u8; 3]>,
+    blank: Vec<u8>,
+    shade_x: Vec<u32>,
+    shade_y: Vec<u32>,
+}
+
+fn draw_band(scene: &Scene, first: usize, end: usize) -> Band {
+    let options = scene.options;
+    let (lines, title, ink) = (&scene.lines, &scene.title, &scene.ink);
+    let (gradient, blank, window) = (&scene.gradient, &scene.blank, scene.window);
+    let (shade_x, shade_y) = (&scene.shade_x, &scene.shade_y);
+    let (digits, gutter, bar) = (scene.digits, scene.gutter, scene.bar);
+    let (win_w, win_h, width) = (scene.win_w, scene.win_h, scene.width);
+    let pad = options.padding;
+    let mut png = Encoder::new(width);
     let mut row = vec![0u8; 3 * width];
     let right = pad + win_w;
+    // The pixels that the row above drew on.
     let mut before = (right, pad);
-    for y in 0..height {
+    for y in first..end {
         let in_window = y >= pad && y < pad + win_h;
         let wy = if in_window { y - pad } else { 0 };
         // How far this row is into a rounded corner, from the window's nearer edge.
@@ -249,7 +335,7 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
         let round = if in_window && edge < RADIUS { RADIUS } else { 0 };
 
         // Below the first corners, the window's inside is the row above's, but for its text.
-        let steady = in_window && wy >= RADIUS && round == 0;
+        let steady = in_window && y > first && wy > RADIUS && round == 0;
         if steady {
             row[0..3 * pad].copy_from_slice(&gradient[3 * y..3 * (y + pad)]);
             row[3 * right..3 * width].copy_from_slice(&gradient[3 * (y + right)..3 * (y + width)]);
@@ -303,7 +389,7 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                 let top = (BAR - CELL_H) / 2;
                 if wy >= top && wy < top + CELL_H {
                     let x = pad + (win_w - title.len() * CELL_W) / 2;
-                    draw(&mut row, x, &title, wy - top, &ink);
+                    draw(&mut row, x, title, wy - top, ink);
                     if title.len() > 0 {
                         let left = if drawn.0 < x { drawn.0 } else { x };
                         drawn = (left, x + title.len() * CELL_W);
@@ -314,9 +400,9 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
                 let line_y = (wy - bar) % LINE_H;
                 if line_y < CELL_H {
                     if options.numbers {
-                        draw(&mut row, pad + INSET, &number(options.first + line, digits), line_y, &ink);
+                        draw(&mut row, pad + INSET, &number(options.first + line, digits), line_y, ink);
                     }
-                    draw(&mut row, pad + INSET + gutter, &lines[line], line_y, &ink);
+                    draw(&mut row, pad + INSET + gutter, &lines[line], line_y, ink);
                     if gutter + lines[line].len() > 0 {
                         drawn = (pad + INSET, pad + INSET + gutter + lines[line].len() * CELL_W);
                     }
@@ -327,12 +413,12 @@ pub fn render(text: &str, classes: &[u8], theme: &Theme, options: &Options) -> V
             let from = if drawn.0 < before.0 { drawn.0 } else { before.0 };
             let to = if drawn.1 > before.1 { drawn.1 } else { before.1 };
             png.row_like_above(&row, &[(0, 3 * pad), (3 * from, 3 * to), (3 * right, 3 * width)]);
-        } else if in_window {
+        } else if in_window && y > first {
             png.row_like_above(&row, &[(0, 3 * width)]);
         } else {
             png.row(&row);
         }
         before = drawn;
     }
-    png.finish()
+    png.finish(end == scene.height)
 }
